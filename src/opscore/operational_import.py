@@ -71,7 +71,7 @@ def _app(record: dict[str, Any]) -> list[str]:
     if type(status) is int and status == 404:
         codes.append("APP_NOT_FOUND")
     latency = record.get("latency_ms")
-    if type(latency) in (int, float) and latency >= 2000:
+    if isinstance(latency, (int, float)) and not isinstance(latency, bool) and latency >= 2000:
         codes.append("APP_SLOW_REQUEST")
     message = _text(record, "raw") + " " + _text(record, "message")
     if re.search(r"authorization\s*:|\b(?:password|pwd|token|api[_-]?key|secret)\s*[=:]", message):
