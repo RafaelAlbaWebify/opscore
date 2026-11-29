@@ -78,9 +78,15 @@ def _app(record: dict[str, Any]) -> list[str]:
         codes.append("APP_SENSITIVE_INDICATOR")
     patterns = {
         "APP_TIMEOUT": ("timed out", "timeout", "deadline exceeded"),
-        "APP_DNS": ("name resolution failed", "dns resolution failed", "nxdomain", "name or service not known"),
+        "APP_DNS": (
+            "name resolution failed", "dns resolution failed", "nxdomain",
+            "name or service not known",
+        ),
         "APP_TLS": ("certificate verify failed", "tls handshake failed", "certificate expired"),
-        "APP_DATABASE": ("database connection failed", "sql connection failed", "deadlock", "could not connect to database", "sql connection pool exhausted"),
+        "APP_DATABASE": (
+            "database connection failed", "sql connection failed", "deadlock",
+            "could not connect to database", "sql connection pool exhausted",
+        ),
         "APP_EXCEPTION": ("traceback", "unhandled exception"),
     }
     for code, terms in patterns.items():
@@ -173,7 +179,8 @@ def normalize_import(request: OperationalImport) -> EvidenceItem:
     else:
         if isinstance(payload, dict):
             key = "entries" if request.kind == "application-log" else "events"
-            payload = payload.get(key, payload.get("records") if request.kind == "windows-event" else None)
+            fallback = payload.get("records") if request.kind == "windows-event" else None
+            payload = payload.get(key, fallback)
         groups.append((request.kind, _records(payload)))
     for group, records in groups:
         total += len(records)

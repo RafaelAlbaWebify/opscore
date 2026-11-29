@@ -12,7 +12,8 @@ def add_operational_import_ui(html: str) -> str:
       card.className = "card wide";
       card.id = "operational-import-panel";
       card.innerHTML = '<h3>Import operational evidence</h3>' +
-        '<p>JSON or application text logs. Selected diagnostic counts are retained, not raw records. ' +
+        '<p>JSON or application text logs. Selected diagnostic counts are retained, ' +
+        'not raw records. ' +
         'Use authorized files and retain originals separately.</p>' +
         '<form id="operational-import-form">' +
         '<label>Evidence type <select id="operational-kind">' +
@@ -22,7 +23,8 @@ def add_operational_import_ui(html: str) -> str:
         '<label>Incident service ID <input id="operational-target" required></label>' +
         '<label>Collection time (UTC ISO 8601) ' +
         '<input id="operational-time" required placeholder="2026-07-14T08:10:00Z"></label>' +
-        '<label>Evidence file <input id="operational-file" type="file" accept=".json,.log,.txt" required>' +
+        '<label>Evidence file <input id="operational-file" type="file" ' +
+        'accept=".json,.log,.txt" required>' +
         '</label><button type="submit">Import evidence</button></form>' +
         '<p id="operational-status" role="status" class="muted"></p>';
       grid.appendChild(card);
