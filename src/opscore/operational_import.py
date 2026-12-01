@@ -204,7 +204,8 @@ def normalize_import(request: OperationalImport) -> EvidenceItem:
                     positions[code].append(index)
     digest = hashlib.sha256(data).hexdigest()
     identity = hashlib.sha256(
-        f"{request.kind}:{request.target_reference}:{digest}".encode()
+        json.dumps(["v2", request.kind, request.target_reference, request.input_format, digest],
+                   separators=(",", ":")).encode()
     ).hexdigest()
     return EvidenceItem(
         evidence_id=f"ev-operational-{identity}",
@@ -217,6 +218,7 @@ def normalize_import(request: OperationalImport) -> EvidenceItem:
             "signal_counts": dict(counts),
             "sample_record_positions": positions,
             "source_sha256": digest,
+            "input_format": request.input_format,
         },
         limitations=[
             "Only selected diagnostic signals and record positions retained.",

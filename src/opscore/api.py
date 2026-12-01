@@ -20,11 +20,17 @@ from opscore.backup_awareness import (
 from opscore.collectors import CollectorRequest, collect_target
 from opscore.connectivity import TcpConnectivityRequest, collect_tcp_connectivity
 from opscore.history import IncidentRevision, IncidentRevisionMetadata
+from opscore.import_limit import OperationalImportLimit
 from opscore.models import EvidenceItem, Incident, IncidentAnalysis, IncidentBundle
 from opscore.operational_import import OperationalImport, normalize_import
 from opscore.operational_import_ui import add_operational_import_ui
 from opscore.portfolio_demo import seed_portfolio_demo
-from opscore.storage import IncidentStore
+from opscore.storage import (
+    EvidenceConflict,
+    EvidenceTargetError,
+    IncidentMissing,
+    IncidentStore,
+)
 from opscore.ui import render_operator_interface
 from opscore.watch_handoff import WatchHandoff, evidence_from_handoff
 
@@ -35,6 +41,21 @@ def create_app(workspace: Path | None = None) -> FastAPI:
     )
     store = IncidentStore(resolved_workspace)
     application = FastAPI(title="OPSCORE API", version=__version__)
+    application.add_middleware(OperationalImportLimit)
+
+    def append_items(
+        incident_id: str, items: list[EvidenceItem], duplicate_detail: str,
+        *, require_service: bool = True,
+    ) -> IncidentBundle:
+        try:
+            return store.append_evidence(incident_id, items, require_service=require_service)
+        except IncidentMissing as exc:
+            raise HTTPException(status_code=404, detail="incident not found") from exc
+        except EvidenceConflict as exc:
+            detail = str(exc) if "legacy operational" in str(exc) else duplicate_detail
+            raise HTTPException(status_code=409, detail=detail) from exc
+        except EvidenceTargetError as exc:
+            raise HTTPException(status_code=422, detail="Invalid evidence target") from exc
 
     @application.exception_handler(RequestValidationError)
     async def handle_validation(request: Request, exc: RequestValidationError) -> Response:
@@ -66,10 +87,10 @@ def create_app(workspace: Path | None = None) -> FastAPI:
         status_code=status.HTTP_201_CREATED,
     )
     def create_incident(bundle: IncidentBundle) -> IncidentBundle:
-        incident_id = bundle.incident.incident_id
-        if store.bundle_exists(incident_id):
-            raise HTTPException(status_code=409, detail="incident already exists")
-        store.save_bundle(bundle)
+        try:
+            store.save_bundle(bundle, create_only=True)
+        except EvidenceConflict as exc:
+            raise HTTPException(status_code=409, detail="incident already exists") from exc
         return bundle
 
     @application.get("/api/incidents/{incident_id}", response_model=IncidentBundle)
@@ -113,14 +134,9 @@ def create_app(workspace: Path | None = None) -> FastAPI:
         status_code=status.HTTP_201_CREATED,
     )
     def add_evidence(incident_id: str, evidence: EvidenceItem) -> IncidentBundle:
-        bundle = store.load_bundle(incident_id)
-        if bundle is None:
-            raise HTTPException(status_code=404, detail="incident not found")
-        if any(item.evidence_id == evidence.evidence_id for item in bundle.evidence):
-            raise HTTPException(status_code=409, detail="evidence already exists")
-        updated = bundle.model_copy(update={"evidence": [*bundle.evidence, evidence]})
-        store.save_bundle(updated)
-        return updated
+        return append_items(
+            incident_id, [evidence], "evidence already exists", require_service=False,
+        )
 
     @application.post(
         "/api/incidents/{incident_id}/collect",
@@ -140,9 +156,7 @@ def create_app(workspace: Path | None = None) -> FastAPI:
                 detail="target_reference is not an incident service",
             )
         collected = collect_target(request)
-        updated = bundle.model_copy(update={"evidence": [*bundle.evidence, *collected]})
-        store.save_bundle(updated)
-        return updated
+        return append_items(incident_id, collected, "evidence already exists")
 
     @application.post(
         "/api/incidents/{incident_id}/connectivity",
@@ -162,9 +176,7 @@ def create_app(workspace: Path | None = None) -> FastAPI:
                 detail="target_reference is not an incident service",
             )
         evidence = collect_tcp_connectivity(request)
-        updated = bundle.model_copy(update={"evidence": [*bundle.evidence, evidence]})
-        store.save_bundle(updated)
-        return updated
+        return append_items(incident_id, [evidence], "evidence already exists")
 
     @application.post(
         "/api/incidents/{incident_id}/backup-awareness",
@@ -184,9 +196,7 @@ def create_app(workspace: Path | None = None) -> FastAPI:
                 detail="target_reference is not an incident service",
             )
         evidence = evidence_from_backup_record(record)
-        updated = bundle.model_copy(update={"evidence": [*bundle.evidence, evidence]})
-        store.save_bundle(updated)
-        return updated
+        return append_items(incident_id, [evidence], "evidence already exists")
 
     @application.post(
         "/api/incidents/{incident_id}/watch-handoff",
@@ -209,12 +219,7 @@ def create_app(workspace: Path | None = None) -> FastAPI:
             imported = evidence_from_handoff(handoff)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        existing_ids = {item.evidence_id for item in bundle.evidence}
-        if any(item.evidence_id in existing_ids for item in imported):
-            raise HTTPException(status_code=409, detail="WATCH run already imported")
-        updated = bundle.model_copy(update={"evidence": [*bundle.evidence, *imported]})
-        store.save_bundle(updated)
-        return updated
+        return append_items(incident_id, imported, "WATCH run already imported")
 
     @application.post(
         "/api/incidents/{incident_id}/operational-import",
@@ -233,11 +238,7 @@ def create_app(workspace: Path | None = None) -> FastAPI:
             item = normalize_import(request)
         except ValueError:
             raise HTTPException(status_code=422, detail="Invalid operational import") from None
-        if any(existing.evidence_id == item.evidence_id for existing in bundle.evidence):
-            raise HTTPException(status_code=409, detail="Operational import already exists")
-        updated = bundle.model_copy(update={"evidence": [*bundle.evidence, item]})
-        store.save_bundle(updated)
-        return updated
+        return append_items(incident_id, [item], "Operational import already exists")
 
     @application.post(
         "/api/incidents/{incident_id}/analyze",

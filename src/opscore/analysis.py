@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, datetime
 
 from opscore.models import (
@@ -98,6 +100,7 @@ def _http_dns_findings(evidence: list[EvidenceItem]) -> list[Finding]:
         item for item in http
         if item.normalized_data.get("status") is None
         and item.normalized_data.get("error")
+        and item.normalized_data.get("connection_attempted") is not False
     ]
     successes = [
         item for item in http
@@ -348,9 +351,15 @@ def analyze(
         counts[finding.finding_id] = counts.get(finding.finding_id, 0) + 1
     for finding in findings:
         if counts[finding.finding_id] > 1:
-            suffix = "-".join(sorted(finding.supporting_evidence_ids))
-            if suffix:
-                finding.finding_id = f"{finding.finding_id}-{suffix}"
+            payload = finding.model_dump(mode="json")
+            payload["supporting_evidence_ids"] = sorted(set(finding.supporting_evidence_ids))
+            payload["contradictory_evidence_ids"] = sorted(set(finding.contradictory_evidence_ids))
+            identity = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+            suffix = hashlib.sha256(identity.encode()).hexdigest()
+            finding.finding_id = f"{finding.finding_id}-{suffix}"
+    # Identical findings are redundant, not distinct observations.
+    unique = {finding.finding_id: finding for finding in findings}
+    findings = list(unique.values())
     return IncidentAnalysis(
         incident=bundle.incident,
         services=bundle.services,

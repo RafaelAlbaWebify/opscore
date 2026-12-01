@@ -91,15 +91,19 @@ def _dns_evidence(request: CollectorRequest, collected_at: datetime) -> Evidence
 
 
 def _http_evidence(
-    request: CollectorRequest, collected_at: datetime, address: str | None
+    request: CollectorRequest, collected_at: datetime, address: str | None,
+    skip_reason: str = "no_resolved_address",
 ) -> EvidenceItem:
     data = _base_data(request)
     started = perf_counter()
+    data["connection_attempted"] = address is not None
+    if address is None:
+        data["skip_reason"] = skip_reason
     try:
         if address is None:
             raise ValueError("No approved resolved address")
         logical = httpx.URL(request.url)
-        host = logical.host
+        host = logical.raw_host.decode("ascii")
         host_header = f"[{host}]" if ":" in host else host
         if logical.port is not None:
             host_header = f"{host_header}:{logical.port}"
@@ -125,7 +129,9 @@ def _http_evidence(
     except (httpx.HTTPError, ValueError) as exc:
         data.update({"status": None, "error": type(exc).__name__})
         status = "partial"
-        limitations = ["HTTP reachability failed within the configured timeout."]
+        limitations = (["HTTP connection not attempted: " + skip_reason]
+                       if address is None else
+                       ["HTTP reachability failed within the configured timeout."])
     return EvidenceItem(
         evidence_id=_evidence_id("http"),
         evidence_type="http-response",
@@ -139,7 +145,8 @@ def _http_evidence(
 
 
 def _tls_evidence(
-    request: CollectorRequest, collected_at: datetime, address: str | None
+    request: CollectorRequest, collected_at: datetime, address: str | None,
+    skip_reason: str = "no_resolved_address",
 ) -> EvidenceItem:
     parsed = urlsplit(request.url)
     hostname = parsed.hostname
@@ -147,6 +154,9 @@ def _tls_evidence(
     port = parsed.port or 443
     data = _base_data(request)
     data.update({"hostname": hostname, "port": port})
+    data["connection_attempted"] = address is not None
+    if address is None:
+        data["skip_reason"] = skip_reason
     try:
         if address is None:
             raise ValueError("No approved resolved address")
@@ -183,7 +193,9 @@ def _tls_evidence(
     except (OSError, ssl.SSLError, ValueError) as exc:
         data.update({"error": type(exc).__name__})
         status = "partial"
-        limitations = ["TLS evidence could not be collected within the configured boundary."]
+        limitations = (["TLS connection not attempted: " + skip_reason]
+                       if address is None else
+                       ["TLS evidence could not be collected within the configured boundary."])
     return EvidenceItem(
         evidence_id=_evidence_id("tls"),
         evidence_type="tls-certificate",
@@ -212,7 +224,8 @@ def collect_target(request: CollectorRequest) -> list[EvidenceItem]:
     address = addresses[0] if approved else None
     if addresses and not approved:
         dns.limitations.append("Public-only policy rejected resolved addresses.")
-    evidence = [dns, _http_evidence(request, collected_at, address)]
+    skip_reason = "public_only_policy" if addresses and not approved else "no_resolved_address"
+    evidence = [dns, _http_evidence(request, collected_at, address, skip_reason)]
     if urlsplit(request.url).scheme == "https":
-        evidence.append(_tls_evidence(request, collected_at, address))
+        evidence.append(_tls_evidence(request, collected_at, address, skip_reason))
     return evidence

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing, suppress
 from pathlib import Path
+from uuid import uuid4
 
 from opscore.assessment import InvestigationAssessment
 from opscore.history import (
@@ -10,8 +13,20 @@ from opscore.history import (
     IncidentRevisionMetadata,
     RevisionType,
 )
-from opscore.models import IncidentAnalysis, IncidentBundle
+from opscore.models import EvidenceItem, IncidentAnalysis, IncidentBundle
 from opscore.reports import render_markdown
+
+
+class EvidenceConflict(ValueError):
+    """Evidence identity is already present or ambiguous."""
+
+
+class EvidenceTargetError(ValueError):
+    """Evidence target is not in the service inventory."""
+
+
+class IncidentMissing(LookupError):
+    """Incident does not exist."""
 
 
 class IncidentStore:
@@ -50,33 +65,93 @@ class IncidentStore:
 
     @staticmethod
     def _write_text_atomic(path: Path, content: str) -> None:
-        temporary = path.with_suffix(f"{path.suffix}.tmp")
-        temporary.write_text(content, encoding="utf-8")
-        temporary.replace(path)
+        IncidentStore._write_bytes_atomic(path, content.encode())
+
+    @staticmethod
+    def _write_bytes_atomic(path: Path, content: bytes) -> None:
+        temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        try:
+            temporary.write_bytes(content)
+            temporary.replace(path)
+        finally:
+            with suppress(FileNotFoundError):
+                temporary.unlink()
 
     def bundle_exists(self, incident_id: str) -> bool:
         return self._bundle_path(incident_id).exists()
 
-    def save_bundle(self, bundle: IncidentBundle) -> Path:
+    def _persist_bundle(self, bundle: IncidentBundle, connection: sqlite3.Connection) -> Path:
         incident_id = bundle.incident.incident_id
         path = self._bundle_path(incident_id)
         payload = bundle.model_dump(mode="json")
-        serialized = json.dumps(payload, indent=2, sort_keys=True)
-        with self.history._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                self.history.append(
-                    incident_id,
-                    RevisionType.BUNDLE,
-                    payload,
-                    connection=connection,
-                )
-                self._write_text_atomic(path, serialized)
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
+        before = path.read_bytes() if path.exists() else None
+        # Refuse further writes if the current JSON diverges from recorded history.
+        row = connection.execute(
+            "SELECT payload_json FROM incident_revisions "
+            "WHERE incident_id = ? AND revision_type = 'bundle' "
+            "ORDER BY revision_number DESC LIMIT 1", (incident_id,),
+        ).fetchone()
+        if row is not None and (before is None or json.loads(before) != json.loads(row[0])):
+            raise RuntimeError("Current incident JSON differs from latest bundle revision")
+        published = False
+        try:
+            self.history.append(incident_id, RevisionType.BUNDLE, payload, connection=connection)
+            self._write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True))
+            published = True
+            connection.commit()
+        except BaseException:
+            if published and connection.in_transaction:
+                if before is None:
+                    path.unlink()
+                else:
+                    self._write_bytes_atomic(path, before)
+            raise
         return path
+
+    def save_bundle(self, bundle: IncidentBundle, *, create_only: bool = False) -> Path:
+        with closing(self.history._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if create_only and self.bundle_exists(bundle.incident.incident_id):
+                raise EvidenceConflict("incident already exists")
+            return self._persist_bundle(bundle, connection)
+
+    def append_evidence(
+        self, incident_id: str, items: list[EvidenceItem], *, require_service: bool = True,
+    ) -> IncidentBundle:
+        with closing(self.history._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            bundle = self.load_bundle(incident_id)
+            if bundle is None:
+                raise IncidentMissing("incident not found")
+            service_ids = {service.service_id for service in bundle.services}
+            if require_service and any(item.target_reference not in service_ids for item in items):
+                raise EvidenceTargetError("target_reference is not an incident service")
+            existing_ids = {item.evidence_id for item in bundle.evidence}
+            incoming_ids = [item.evidence_id for item in items]
+            if (
+                len(set(incoming_ids)) != len(incoming_ids)
+                or existing_ids.intersection(incoming_ids)
+            ):
+                raise EvidenceConflict("evidence already exists")
+            # Older preview imports lack a format. Do not silently duplicate them.
+            for item in items:
+                if item.source_system != "opscore-operational-import":
+                    continue
+                if any(
+                    old.source_system == item.source_system
+                    and old.evidence_type == item.evidence_type
+                    and old.target_reference == item.target_reference
+                    and old.normalized_data.get("source_sha256")
+                    == item.normalized_data.get("source_sha256")
+                    and "input_format" not in old.normalized_data
+                    for old in bundle.evidence
+                ):
+                    raise EvidenceConflict("legacy operational import requires review")
+            updated = IncidentBundle.model_validate({
+                **bundle.model_dump(), "evidence": [*bundle.evidence, *items],
+            })
+            self._persist_bundle(updated, connection)
+            return updated
 
     def load_bundle(self, incident_id: str) -> IncidentBundle | None:
         path = self._bundle_path(incident_id)

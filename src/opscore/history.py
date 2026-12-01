@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -76,7 +77,8 @@ class IncidentHistoryStore:
         )
 
     def _bootstrap(self) -> None:
-        with self._connect() as connection:
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
                 SELECT sql FROM sqlite_master
@@ -95,7 +97,6 @@ class IncidentHistoryStore:
                     """
                 )
                 return
-            connection.execute("BEGIN IMMEDIATE")
             try:
                 connection.execute(
                     "ALTER TABLE incident_revisions RENAME TO incident_revisions_m8"
